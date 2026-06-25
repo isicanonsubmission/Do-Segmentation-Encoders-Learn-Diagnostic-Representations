@@ -1,0 +1,268 @@
+import torch
+from torch.utils.data import DataLoader, ConcatDataset
+from tqdm import tqdm
+import gc
+import optuna
+from medmnist import INFO
+
+from src.training.loops import run_epoch_classifier
+from src.training.metrics import classification_report_after_run
+from src.utils.utils import set_seed, build_loss_weight
+from src.data.base import FixedDepthEmbeddingDataset
+from src.models.heads import WeightedSumClassifier
+
+from experiments.MedMNIST3D.config import SEED, DEVICE, EMBEDDINGS_ROOT, DATASETS, OPTIMIZATION_ROOT
+
+def train_single_dataset(train_ds, val_ds, params, device, trial=None):
+
+    multilabel = train_ds.is_multilabel
+
+    class_w = build_loss_weight(train_ds, device) if params["use_class_weights"] else None
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=params["batch_size"],
+        shuffle=True,
+        pin_memory=(device == "cuda"),
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=params["batch_size"],
+        shuffle=False,
+        pin_memory=(device == "cuda"),
+    )
+
+    model = WeightedSumClassifier(
+        embed_dim=params["embed_dim"],
+        num_outputs=params["num_outputs"],
+        hidden=params["hidden"],
+        dropout=params["dropout"],
+    ).to(device)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=params["lr"], weight_decay=params["weight_decay"])
+
+    selection_name = None
+    best_val_metric = -float("inf")
+    epochs_wo_improve = 0
+    min_delta = 1e-4
+
+    for ep in range(1, params["epochs"] + 1):
+        tr = run_epoch_classifier(model, train_loader, optimizer, device, multilabel, train=True, class_w=class_w)
+        va = run_epoch_classifier(model, val_loader, None, device, multilabel, train=False, class_w=class_w)
+
+        if selection_name is None:
+            selection_name = va["selection_name"]
+
+        msg = (
+            f"[{ep:03d}/{params["epochs"]:03d}] "
+            f"train loss={tr['loss']:.4f} acc={tr['accuracy']:.4f} macro_f1={tr['macro_f1']:.4f} | "
+            f"val loss={va['loss']:.4f} acc={va['accuracy']:.4f} macro_f1={va['macro_f1']:.4f}"
+        )
+        if "balanced_accuracy" in tr:
+            msg += f" bal_acc={tr['balanced_accuracy']:.4f}"
+        if "balanced_accuracy" in va:
+            msg += f" val_bal_acc={va['balanced_accuracy']:.4f}"
+
+
+        val_metric = va["selection_metric"]
+        
+        if trial is not None:
+            trial.report(val_metric, step=ep)
+            if trial.should_prune():
+                raise optuna.TrialPruned()
+        if val_metric > best_val_metric + min_delta:
+            best_val_metric = val_metric
+            epochs_wo_improve = 0
+        else:
+            epochs_wo_improve += 1
+            if epochs_wo_improve >= params["patience"]:
+                break
+    del model, optimizer, train_loader, val_loader
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return best_val_metric
+
+def objective_factory(train_ds, val_ds, device):
+    def objective(trial):
+        # -------- hyperparameters --------
+        params = {
+            "embed_dim": train_ds.embed_dim,
+            "num_outputs": train_ds.num_outputs,
+            "epochs": 40,
+            "num_workers": 4,
+            "hidden": trial.suggest_categorical("hidden", [8, 16, 32, 64, 128]),
+            "dropout": trial.suggest_float("dropout", 0.0, 0.7),
+            "lr": trial.suggest_float("lr", 1e-5, 3e-3, log=True),
+            "weight_decay": trial.suggest_float("weight_decay", 1e-6, 1e-2, log=True),
+            "batch_size": trial.suggest_categorical("batch_size", [32, 64, 128, 256]),
+            "use_class_weights": trial.suggest_categorical("use_class_weights", [False, True]),
+            "patience": trial.suggest_categorical("patience", [5, 8, 10]),
+        }
+        return train_single_dataset(train_ds, val_ds, params, device, trial=trial)
+    return objective
+
+def fit_full_and_test(train_ds, val_ds, test_ds, params, device):
+    full_train_ds = ConcatDataset([train_ds, val_ds])
+    multilabel = train_ds.is_multilabel
+
+    class_w = build_loss_weight(train_ds, device) if params["use_class_weights"] else None
+
+    train_loader = DataLoader(
+        full_train_ds,
+        batch_size=params["batch_size"],
+        shuffle=True,
+        num_workers=params["num_workers"],
+        pin_memory=(device == "cuda"),
+    )
+    test_loader = DataLoader(
+        test_ds,
+        batch_size=params["batch_size"],
+        shuffle=False,
+        num_workers=params["num_workers"],
+        pin_memory=(device == "cuda"),
+    )
+
+    model = WeightedSumClassifier(
+        embed_dim=params["embed_dim"],
+        num_outputs=params["num_outputs"],
+        hidden=params["hidden"],
+        dropout=params["dropout"],
+    ).to(device)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=params["lr"],
+        weight_decay=params["weight_decay"],
+    )
+
+    for ep in range(1, params["epochs"] + 1):
+        tr = run_epoch_classifier(
+            model, train_loader, optimizer, device,
+            multilabel, train=True, class_w=class_w
+        )
+
+        msg = (
+            f"[FULL {ep:03d}/{params['epochs']:03d}] "
+            f"train loss={tr['loss']:.4f} acc={tr['accuracy']:.4f} macro_f1={tr['macro_f1']:.4f}"
+        )
+        if "balanced_accuracy" in tr:
+            msg += f" bal_acc={tr['balanced_accuracy']:.4f}"
+        print(msg)
+
+    te = run_epoch_classifier(
+        model, test_loader, None, device,
+        multilabel, train=False, class_w=class_w
+    )
+
+    msg = (
+        f"TEST: loss={te['loss']:.4f} "
+        f"acc={te['accuracy']:.4f} "
+        f"macro_f1={te['macro_f1']:.4f}"
+    )
+    if "balanced_accuracy" in te:
+        msg += f" bal_acc={te['balanced_accuracy']:.4f}"
+    print(msg)
+
+    return model, test_loader, te
+
+def main():
+    set_seed(SEED)
+
+    for dataset in tqdm(DATASETS):
+        outdir_dataset = EMBEDDINGS_ROOT / dataset
+        optimization_dir = OPTIMIZATION_ROOT / dataset
+        optimization_dir.mkdir(parents=True, exist_ok=True)
+
+
+        storage_url = f"sqlite:///{optimization_dir / 'study.db'}"
+        study_name = f"medmnist3d_{dataset}"
+
+        train_ds = FixedDepthEmbeddingDataset(outdir_dataset / "train")
+        val_ds   = FixedDepthEmbeddingDataset(outdir_dataset / "val", infer_num_classes=False)
+        test_ds  = FixedDepthEmbeddingDataset(outdir_dataset / "test", infer_num_classes=False)
+
+        study = optuna.create_study(
+            direction="maximize",
+            sampler=optuna.samplers.TPESampler(seed=SEED),
+            pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=5),
+            storage=storage_url,
+            study_name=study_name,
+            load_if_exists=True,
+        )
+
+        study.optimize(
+            objective_factory(train_ds, val_ds, DEVICE),
+            n_trials=200,
+            gc_after_trial=True,
+            catch=(RuntimeError, ValueError, OSError),
+        )
+
+        print(f"\nBest trial for {dataset}:")
+        print("  value:", study.best_trial.value)
+        print("  params:")
+        for k, v in study.best_trial.params.items():
+            print(f"    {k}: {v}")
+
+        print(f"\nBest trial for {dataset}:")
+        print("  value:", study.best_trial.value)
+        print("  params:")
+        for k, v in study.best_trial.params.items():
+            print(f"    {k}: {v}")
+
+        best_params = {
+            **study.best_trial.params,
+            "embed_dim": train_ds.embed_dim,
+            "num_outputs": train_ds.num_outputs,
+            "epochs": 40,
+            "num_workers": 4,
+        }
+
+        model, test_loader, te = fit_full_and_test(
+            train_ds=train_ds,
+            val_ds=val_ds,
+            test_ds=test_ds,
+            params=best_params,
+            device=DEVICE,
+        )
+
+        stats = {
+            "test": te,
+            "best_val_selection_metric": study.best_trial.value,
+            "selection_name": "optuna_val_selection_metric",
+            "multilabel": train_ds.is_multilabel,
+            "num_slices": train_ds.num_slices,
+            "embed_dim": train_ds.embed_dim,
+            "num_outputs": train_ds.num_outputs,
+            "class_counts": train_ds.class_counts,
+        }
+
+        print(
+            f"{dataset}: selected by {stats['selection_name']}="
+            f"{stats['best_val_selection_metric']:.4f}"
+        )
+
+        label_names = None
+        if not stats["multilabel"]:
+            label_names = [
+                INFO[dataset]["label"][str(i)]
+                for i in range(stats["num_outputs"])
+            ]
+
+        classification_report_after_run(
+            model=model,
+            loader=test_loader,
+            device=DEVICE,
+            multilabel=stats["multilabel"],
+            label_names=label_names,
+        )
+
+        del model, test_loader
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+if __name__ == "__main__":
+    main()
