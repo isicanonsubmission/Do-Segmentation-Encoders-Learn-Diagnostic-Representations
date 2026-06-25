@@ -1,0 +1,45 @@
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: milk10k-hparam-search
+  namespace: kuberay
+spec:
+  entrypoint: >-
+    python experiments/MILK10k/3_hyperparameter_search_ray.py
+    --data-root /mnt/storage/resources/data/milk10k
+    --embedding-dir /mnt/storage/outputs/embeddings/milk10k
+    --output-dir /mnt/storage/outputs
+    --storage-url sqlite:////mnt/storage/outputs/optuna_milk10k.db
+    --n-trials 1
+    --device cuda
+    --smoke-test
+  shutdownAfterJobFinishes: true
+  ttlSecondsAfterFinished: 3600
+  rayClusterSpec:
+    rayVersion: "2.55.1"
+    headGroupSpec:
+      rayStartParams:
+        dashboard-host: "0.0.0.0"
+      template:
+        spec:
+          serviceAccountName: rayjob-user
+          containers:
+            - name: ray-head
+              image: gatvdocker/generalized-foundational-embeddings:0.4
+              imagePullPolicy: Always
+              resources:
+                requests:
+                  cpu: "2"
+                  memory: "8Gi"
+                  nvidia.com/gpu: "1"
+                limits:
+                  cpu: "4"
+                  memory: "16Gi"
+                  nvidia.com/gpu: "1"
+              volumeMounts:
+                - name: storage
+                  mountPath: /mnt/storage
+          volumes:
+            - name: storage
+              persistentVolumeClaim:
+                claimName: generalized-embeddings-pvc-iscsi

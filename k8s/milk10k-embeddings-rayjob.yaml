@@ -1,0 +1,44 @@
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: milk10k-embeddings
+  namespace: kuberay
+spec:
+  entrypoint: >-
+    python experiments/MILK10k/1_generate_embeddings_ray.py
+    --input-dir /mnt/storage/resources/data/milk10k/MILK10k_Training_Input
+    --outdir /mnt/storage/outputs/embeddings/milk10k
+    --checkpoint-path /mnt/storage/resources/hiera_only.pth
+    --yaml-path /mnt/storage/resources/sam2_hiera_t.yaml
+    --num-workers 1
+    --limit 32
+  shutdownAfterJobFinishes: true
+  ttlSecondsAfterFinished: 3600
+  rayClusterSpec:
+    rayVersion: "2.55.1"
+    headGroupSpec:
+      rayStartParams:
+        dashboard-host: "0.0.0.0"
+      template:
+        spec:
+          serviceAccountName: rayjob-user
+          containers:
+            - name: ray-head
+              image: gatvdocker/generalized-foundational-embeddings:0.3
+              imagePullPolicy: Always
+              resources:
+                requests:
+                  cpu: "2"
+                  memory: "8Gi"
+                  nvidia.com/gpu: "1"
+                limits:
+                  cpu: "4"
+                  memory: "16Gi"
+                  nvidia.com/gpu: "1"
+              volumeMounts:
+                - name: storage
+                  mountPath: /mnt/storage
+          volumes:
+            - name: storage
+              persistentVolumeClaim:
+                claimName: generalized-embeddings-pvc-iscsi

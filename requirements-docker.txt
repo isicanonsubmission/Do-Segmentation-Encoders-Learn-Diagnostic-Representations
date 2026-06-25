@@ -1,0 +1,12 @@
+# Minimal runtime dependencies for the KubeRay MILK10k embedding and search jobs.
+# The Ray GPU base image is expected to provide ray, torch, and torchvision.
+numpy
+pandas
+pillow
+PyYAML
+scikit-learn
+optuna
+SQLAlchemy
+minio
+timm
+tqdm
