@@ -1,0 +1,8 @@
+{
+  "model_name": "vit_small_patch14_dinov2",
+  "repo_id": "timm/vit_small_patch14_dinov2.lvd142m",
+  "filename": "model.safetensors",
+  "revision": "main",
+  "url": "https://huggingface.co/timm/vit_small_patch14_dinov2.lvd142m/resolve/main/model.safetensors",
+  "weights_path": "resources/dinov2/vit_small_patch14_dinov2/model.safetensors"
+}
