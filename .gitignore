@@ -1,0 +1,10 @@
+.venv
+resources/data/*
+outputs
+__pycache__
+.vscode
+resources/sam2_hiera_tiny.pt
+resources/MedSAM2_latest.pt
+resources/medsam2hiera.pth
+.codex
+.agents
